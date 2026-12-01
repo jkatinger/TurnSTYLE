@@ -7,6 +7,11 @@ private actor ClaudeTitleWorker {
     func connectedCatalog(root: URL) throws -> [TrackedSession] {
         try CodexDesktopCatalog().discover(file: root.appendingPathComponent("sqlite/codex.db"), limit: Int(Int32.max))
     }
+    func excludedSessions(in state: QueueState) -> [TrackedSession] {
+        var checked = state
+        checked.excludeBackgroundRuns()
+        return checked.sessions.filter { $0.backgroundRun == true || $0.commandOnly == true }
+    }
     private var reader = ClaudeTitles()
     func titles(for sessions: [TrackedSession], root: URL, codexRoot: URL) -> [String: String] {
         var result = reader.titles(for: sessions, root: root)
@@ -125,6 +130,7 @@ enum QueueFilter: String, CaseIterable {
     private let disk = QueuePersistence()
     private let inbox = EventInbox()
     private let titleWorker = ClaudeTitleWorker()
+    private var refreshingOrigins = false
     private var refreshingTitles = false
     private var lastTitleRefresh = Date.distantPast
 
@@ -220,7 +226,7 @@ enum QueueFilter: String, CaseIterable {
                 try inbox.acknowledge(pending.map(\.0))
             }
         } catch { self.error = "Could not update the queue: \(error.localizedDescription)" }
-        if state.excludeBackgroundRuns() { save() }
+        refreshOriginsIfNeeded()
         refreshCatalogIfNeeded()
         refreshTitlesIfNeeded()
         if selection != nil && !visible.contains(where: { $0.id == selection }) { selection = visible.first?.id }
@@ -232,6 +238,35 @@ enum QueueFilter: String, CaseIterable {
             }
         }
         onChange?()
+    }
+    private func refreshOriginsIfNeeded() {
+        guard !refreshingOrigins else { return }
+        refreshingOrigins = true
+        let snapshot = state
+        let folder = root
+        Task {
+            defer { refreshingOrigins = false }
+            let excluded = await titleWorker.excludedSessions(in: snapshot)
+            guard !demo, !unreadableState, root == folder else { return }
+            let results = Dictionary(excluded.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            var changed = false
+            for index in state.sessions.indices {
+                let current = state.sessions[index]
+                guard let checked = results[current.id],
+                    current.transcriptPath == checked.transcriptPath,
+                    current.lastEventAt == checked.lastEventAt
+                else { continue }
+                if checked.backgroundRun == true && current.backgroundRun != true {
+                    state.sessions[index].backgroundRun = true
+                    changed = true
+                }
+                if checked.commandOnly == true && current.commandOnly != true {
+                    state.sessions[index].commandOnly = true
+                    changed = true
+                }
+            }
+            if changed { save() }
+        }
     }
     private func importAndArchiveInitially() {
         guard state.initialArchiveCompleted != true, !unreadableState else { return }

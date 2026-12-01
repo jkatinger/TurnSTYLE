@@ -305,22 +305,27 @@ struct QueueView: View {
                     if !model.searching && model.filter == .active {
                         tableCard(
                             "WORKING", sessions: model.working, availableWidth: geometry.size.width - 40,
+                            viewportHeight: geometry.size.height,
                             empty: "No chats working right now.")
                         tableCard(
                             "UP NEXT", sessions: model.upNext, availableWidth: geometry.size.width - 40,
+                            viewportHeight: geometry.size.height,
                             empty: "You’re caught up. Chats will appear here when they need attention.")
                     } else {
                         tableCard(
                             model.searching ? "SEARCH · ALL STATUSES" : "CONVERSATIONS", sessions: model.visible,
-                            availableWidth: geometry.size.width - 40,
+                            availableWidth: geometry.size.width - 40, viewportHeight: geometry.size.height,
                             empty: model.searching
                                 ? "No matching chats. Try another title, project, or source." : "Nothing here yet.")
                     }
                 }.padding(.vertical, 16).padding(.horizontal, 20)
-            }.background(tableCanvas)
+                    .background(ThinVerticalScroller())
+            }.coordinateSpace(name: "queueViewport").background(tableCanvas)
         }
     }
-    private func tableCard(_ title: String, sessions: [TrackedSession], availableWidth: CGFloat, empty: String)
+    private func tableCard(
+        _ title: String, sessions: [TrackedSession], availableWidth: CGFloat, viewportHeight: CGFloat, empty: String
+    )
         -> some View
     {
         let tableWidth = columns.total + rowControlWidth
@@ -332,9 +337,7 @@ struct QueueView: View {
             ScrollView(.horizontal) {
                 VStack(spacing: 0) {
                     SessionTableHeader(model: model, columns: columns, availableWidth: columnWidth)
-                    LazyVStack(spacing: 0) {
-                        tableRows(sessions, availableWidth: columnWidth, empty: empty)
-                    }
+                    tableRows(sessions, availableWidth: columnWidth, viewportHeight: viewportHeight, empty: empty)
                 }.frame(width: max(tableWidth, availableWidth))
                     .padding(.bottom, overflow ? 12 : 0)
             }.frame(width: availableWidth, height: 28 + bodyHeight + (overflow ? 12 : 0))
@@ -361,18 +364,31 @@ struct QueueView: View {
                 .background(title == "WORKING" ? AppPalette.workingHeader : AppPalette.surface)
         }
     }
-    @ViewBuilder private func tableRows(_ sessions: [TrackedSession], availableWidth: CGFloat, empty: String)
-        -> some View
-    {
+    @ViewBuilder private func tableRows(
+        _ sessions: [TrackedSession], availableWidth: CGFloat, viewportHeight: CGFloat, empty: String
+    ) -> some View {
         if sessions.isEmpty {
             Text(empty).font(.system(size: 11)).foregroundStyle(muted)
-                .padding(.horizontal, 9).frame(maxWidth: .infinity, minHeight: 38, alignment: .leading).background(
-                    AppPalette.surface)
+                .padding(.horizontal, 9).frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+                .background(AppPalette.surface)
         } else {
-            ForEach(sessions) { session in
-                SessionRow(model: model, columns: columns, session: session, availableWidth: availableWidth)
-                    .zIndex(columns.hoveredSessionID == session.id ? 10 : 0)
-            }
+            // The horizontal scroller spans the entire table height, so its lazy
+            // stack would otherwise consider every row visible. Use the outer
+            // vertical viewport to retain only nearby rows and full scroll height.
+            GeometryReader { geometry in
+                let rowHeight: CGFloat = 32
+                let top = geometry.frame(in: .named("queueViewport")).minY
+                let first = max(0, min(sessions.count, Int(floor(-top / rowHeight)) - 6))
+                let last = max(first, min(sessions.count, Int(ceil((viewportHeight - top) / rowHeight)) + 6))
+                VStack(spacing: 0) {
+                    Color.clear.frame(height: CGFloat(first) * rowHeight)
+                    ForEach(sessions[first..<last]) { session in
+                        SessionRow(model: model, columns: columns, session: session, availableWidth: availableWidth)
+                            .zIndex(columns.hoveredSessionID == session.id ? 10 : 0)
+                    }
+                    Color.clear.frame(height: CGFloat(sessions.count - last) * rowHeight)
+                }
+            }.frame(height: CGFloat(sessions.count) * 32)
         }
     }
 
@@ -1023,5 +1039,26 @@ private struct HistoryView: View {
                     .buttonStyle(.borderedProminent).tint(AppPalette.button).disabled(model.historySelection.isEmpty)
             }
         }.padding(28).frame(width: 700, height: 510).background(paper).foregroundStyle(ink)
+    }
+}
+
+/// Use the compact native overlay scroller for the main queue.
+private struct ThinVerticalScroller: NSViewRepresentable {
+    func makeNSView(context: Context) -> ScrollerAnchor { ScrollerAnchor() }
+    func updateNSView(_ view: ScrollerAnchor, context: Context) { view.configureScroller() }
+
+    final class ScrollerAnchor: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            configureScroller()
+        }
+
+        func configureScroller() {
+            DispatchQueue.main.async { [weak self] in
+                guard let scrollView = self?.enclosingScrollView else { return }
+                scrollView.scrollerStyle = .overlay
+                scrollView.verticalScroller?.controlSize = .mini
+            }
+        }
     }
 }
